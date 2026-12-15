@@ -1,30 +1,38 @@
 /**
- * Google OAuth 2.0 (Google Identity Services) helper for VaxCare Staff Portal.
+ * Google Identity Services (ID Token / renderButton) helper for VaxCare Staff Portal.
  *
- * Dynamically loads https://accounts.google.com/gsi/client once and opens a
- * Google Account chooser popup so staff can connect their actual Gmail account
- * for sign-in or password reset verification.
+ * Dynamically loads https://accounts.google.com/gsi/client once, initializes
+ * google.accounts.id with the public Client ID, and renders Google's official
+ * Sign-In button so Google issues a signed OIDC ID token (JWT credential).
  */
+
+export interface GoogleCredentialResponse {
+  credential?: string;
+  select_by?: string;
+}
+
+export interface GoogleRenderButtonOptions {
+  type?: "standard" | "icon";
+  theme?: "outline" | "filled_blue" | "filled_black";
+  size?: "large" | "medium" | "small";
+  text?: "signin_with" | "signup_with" | "continue_with" | "signin";
+  shape?: "rectangular" | "pill" | "circle" | "square";
+  width?: number;
+  logo_alignment?: "left" | "center";
+}
 
 declare global {
   interface Window {
     google?: {
       accounts?: {
-        oauth2?: {
-          initTokenClient: (config: {
+        id?: {
+          initialize: (config: {
             client_id: string;
-            scope: string;
-            hint?: string;
-            prompt?: string;
-            callback: (response: {
-              access_token?: string;
-              error?: string;
-              error_description?: string;
-            }) => void;
-            error_callback?: (error: { type: string; message?: string }) => void;
-          }) => {
-            requestAccessToken: (overrideConfig?: { prompt?: string; hint?: string }) => void;
-          };
+            callback: (response: GoogleCredentialResponse) => void;
+            auto_select?: boolean;
+            cancel_on_tap_outside?: boolean;
+          }) => void;
+          renderButton: (parent: HTMLElement, options: GoogleRenderButtonOptions) => void;
         };
       };
     };
@@ -34,6 +42,9 @@ declare global {
 const GSI_SCRIPT_ID = "vaxcare-google-gsi-script";
 const PLACEHOLDER_CLIENT_ID = "your-google-client-id.apps.googleusercontent.com";
 let gsiLoadPromise: Promise<void> | null = null;
+let initializedClientId: string | null = null;
+let activeCredentialHandler: ((idToken: string) => void) | null = null;
+let activeMissingCredentialHandler: ((msg: string) => void) | null = null;
 
 export function getEnvGoogleClientId(): string | null {
   const raw = (import.meta as any).env?.VITE_GOOGLE_CLIENT_ID as string | undefined;
@@ -47,20 +58,20 @@ export function getEnvGoogleClientId(): string | null {
 
 export function loadGoogleIdentityScript(): Promise<void> {
   if (typeof window === "undefined") return Promise.resolve();
-  if (window.google?.accounts?.oauth2) return Promise.resolve();
+  if (window.google?.accounts?.id) return Promise.resolve();
   if (gsiLoadPromise) return gsiLoadPromise;
 
   gsiLoadPromise = new Promise((resolve, reject) => {
     const existing = document.getElementById(GSI_SCRIPT_ID) as HTMLScriptElement | null;
     if (existing) {
-      if (window.google?.accounts?.oauth2) {
+      if (window.google?.accounts?.id) {
         resolve();
         return;
       }
       existing.addEventListener("load", () => resolve());
       existing.addEventListener("error", () => {
         gsiLoadPromise = null;
-        reject(new Error("Failed to load Google Sign-In script."));
+        reject(new Error("Could not load Google Sign-In script."));
       });
       return;
     }
@@ -73,7 +84,7 @@ export function loadGoogleIdentityScript(): Promise<void> {
     script.onload = () => resolve();
     script.onerror = () => {
       gsiLoadPromise = null;
-      reject(new Error("Could not load Google Sign-In from accounts.google.com."));
+      reject(new Error("Could not load Google Sign-In script from accounts.google.com."));
     };
     document.head.appendChild(script);
   });
@@ -81,59 +92,51 @@ export function loadGoogleIdentityScript(): Promise<void> {
   return gsiLoadPromise;
 }
 
-/**
- * Opens Google's account selection / OAuth popup and resolves with an OAuth access_token
- * for the user's verified Gmail account.
- */
-export async function requestGoogleGmailAccessToken(options?: {
-  clientId?: string | null;
-  loginHint?: string;
-}): Promise<string> {
-  const resolvedClientId = options?.clientId || getEnvGoogleClientId();
-  if (!resolvedClientId) {
-    throw new Error(
-      "Google OAuth is not configured yet. Set VITE_GOOGLE_CLIENT_ID in apps/frontend/.env and GOOGLE_CLIENT_ID in apps/backend/.env."
-    );
-  }
-
+export async function initializeAndRenderGoogleButton(params: {
+  container: HTMLElement;
+  clientId: string;
+  onCredential: (idToken: string) => void;
+  onError: (message: string) => void;
+  text?: GoogleRenderButtonOptions["text"];
+}): Promise<void> {
   await loadGoogleIdentityScript();
 
-  const oauth2 = window.google?.accounts?.oauth2;
-  if (!oauth2) {
-    throw new Error("Google Identity Services failed to initialize.");
+  const gsiId = window.google?.accounts?.id;
+  if (!gsiId) {
+    throw new Error("Google Identity Services did not initialize in this browser.");
   }
 
-  return new Promise((resolve, reject) => {
-    const client = oauth2.initTokenClient({
-      client_id: resolvedClientId,
-      scope: "openid email profile",
-      prompt: "select_account",
-      hint: options?.loginHint?.trim() || undefined,
-      callback: (response) => {
-        if (response.error) {
-          reject(new Error(response.error_description || response.error || "Google sign-in was cancelled."));
-          return;
-        }
-        if (!response.access_token) {
-          reject(new Error("Google did not return an access token."));
-          return;
-        }
-        resolve(response.access_token);
-      },
-      error_callback: (err) => {
-        if (err.type === "popup_closed") {
-          reject(new Error("Google account connection was cancelled."));
-        } else if (err.type === "popup_failed_to_open") {
-          reject(new Error("Google Sign-In popup was blocked by your browser. Please allow popups and try again."));
-        } else {
-          reject(new Error(err.message || "Google Sign-In popup error."));
-        }
-      },
-    });
+  activeCredentialHandler = params.onCredential;
+  activeMissingCredentialHandler = params.onError;
 
-    client.requestAccessToken({
-      prompt: "select_account",
-      hint: options?.loginHint?.trim() || undefined,
+  if (initializedClientId !== params.clientId) {
+    gsiId.initialize({
+      client_id: params.clientId,
+      callback: (response: GoogleCredentialResponse) => {
+        if (!response?.credential) {
+          if ((import.meta as any).env?.DEV) {
+            console.error("[Google ID Sign-In] Callback missing credential:", response);
+          }
+          activeMissingCredentialHandler?.("Google Sign-In did not return a valid ID token.");
+          return;
+        }
+        activeCredentialHandler?.(response.credential);
+      },
+      auto_select: false,
+      cancel_on_tap_outside: true,
     });
+    initializedClientId = params.clientId;
+  }
+
+  const width = Math.min(400, Math.max(240, params.container.clientWidth || 360));
+  params.container.innerHTML = "";
+  gsiId.renderButton(params.container, {
+    type: "standard",
+    theme: "outline",
+    size: "large",
+    text: params.text || "signin_with",
+    shape: "rectangular",
+    logo_alignment: "left",
+    width,
   });
 }

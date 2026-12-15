@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   display_name  VARCHAR(100) NOT NULL,
   role          VARCHAR(20) NOT NULL CHECK (role IN ('admin', 'worker', 'resident')),
+  status        VARCHAR(20) NOT NULL DEFAULT 'approved' CHECK (status IN ('pending', 'approved', 'rejected')),
   resident_id   VARCHAR(20),              -- only set when role = 'resident'
   avatar        VARCHAR(5),
   title         VARCHAR(100),

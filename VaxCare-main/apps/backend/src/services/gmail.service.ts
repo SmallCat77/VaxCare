@@ -2,9 +2,13 @@ import fs from "fs";
 import path from "path";
 import dotenv from "dotenv";
 import nodemailer from "nodemailer";
+import { OAuth2Client } from "google-auth-library";
 import { ApiError } from "../middleware/errorHandler";
 
-let lastLoadedEnvMtimeMs = 0;
+export const googleOAuthClient = new OAuth2Client();
+const VALID_GOOGLE_ISSUERS = new Set(["accounts.google.com", "https://accounts.google.com"]);
+
+let lastLoadedEnvMtimeMs = Date.now();
 
 function syncEnvFromDiskIfUpdated(): void {
   const candidates = [
@@ -174,86 +178,69 @@ export interface VerifiedGoogleAccount {
   sub: string;
 }
 
-async function fetchJsonWithTimeout(url: string, init?: RequestInit, timeoutMs = 5000): Promise<any> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, { ...init, signal: controller.signal });
-    const data = await res.json().catch(() => null);
-    if (!res.ok) {
-      throw new ApiError(401, data?.error_description || data?.error || "Google account verification failed.");
-    }
-    return data;
-  } catch (err: any) {
-    if (err instanceof ApiError) throw err;
-    throw new ApiError(503, "Could not reach Google OAuth verification service. Please try again.");
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 /**
- * Verifies a real Google OAuth accessToken or idToken against Google's OAuth endpoints
- * and ensures the token belongs to this app's GOOGLE_CLIENT_ID and has a verified email.
+ * Cryptographically verifies a Google Identity Services ID token (JWT) using
+ * Google's public keys, validating signature, audience, issuer, expiry, and email_verified.
  */
-export async function verifyGoogleOAuthToken(params: {
-  accessToken?: string;
-  idToken?: string;
-}): Promise<VerifiedGoogleAccount> {
+export async function verifyGoogleIdToken(idToken: string): Promise<VerifiedGoogleAccount> {
   const expectedClientId = getConfiguredGoogleClientId();
   if (!expectedClientId) {
     throw new ApiError(
       503,
-      "Google OAuth is not configured on the server. Set GOOGLE_CLIENT_ID in apps/backend/.env and VITE_GOOGLE_CLIENT_ID in apps/frontend/.env."
+      "Google Sign-In is not configured on the server. Set GOOGLE_CLIENT_ID on the backend."
     );
   }
 
-  const { accessToken, idToken } = params;
-  if (!accessToken && !idToken) {
-    throw new ApiError(400, "A Google OAuth accessToken or idToken is required.");
+  const trimmedToken = typeof idToken === "string" ? idToken.trim() : "";
+  if (!trimmedToken) {
+    throw new ApiError(400, "A Google ID token is required.");
   }
 
-  if (accessToken) {
-    const tokenInfo = await fetchJsonWithTimeout(
-      `https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=${encodeURIComponent(accessToken)}`
-    );
-    const tokenAud = tokenInfo?.aud || tokenInfo?.azp;
-    if (!tokenAud || tokenAud !== expectedClientId) {
-      throw new ApiError(403, "Google OAuth token audience mismatch.");
-    }
-
-    const userInfo = await fetchJsonWithTimeout("https://www.googleapis.com/oauth2/v3/userinfo", {
-      headers: { Authorization: `Bearer ${accessToken}` },
+  let payload: any;
+  try {
+    const ticket = await googleOAuthClient.verifyIdToken({
+      idToken: trimmedToken,
+      audience: expectedClientId,
     });
-
-    const isVerified = userInfo?.email_verified === true || userInfo?.email_verified === "true";
-    if (!userInfo?.email || !isVerified) {
-      throw new ApiError(403, "Your Google account email address is not verified.");
+    payload = ticket.getPayload();
+  } catch (err: any) {
+    if (process.env.NODE_ENV !== "production") {
+      console.error("[Google ID Token] Verification failed:", err?.message || err);
     }
-
-    return {
-      email: String(userInfo.email).trim().toLowerCase(),
-      name: String(userInfo.name || userInfo.email).trim(),
-      picture: userInfo.picture,
-      sub: String(userInfo.sub || ""),
-    };
+    throw new ApiError(401, "Google ID token verification failed. Please sign in with Google again.");
   }
 
-  const idInfo = await fetchJsonWithTimeout(
-    `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken!)}`
-  );
-  if (!idInfo?.aud || idInfo.aud !== expectedClientId) {
+  if (!payload) {
+    throw new ApiError(401, "Google ID token payload is empty.");
+  }
+
+  if (!payload.iss || !VALID_GOOGLE_ISSUERS.has(String(payload.iss))) {
+    throw new ApiError(401, "Invalid Google ID token issuer.");
+  }
+
+  const audMatches = Array.isArray(payload.aud)
+    ? payload.aud.includes(expectedClientId)
+    : payload.aud === expectedClientId;
+  if (!audMatches) {
     throw new ApiError(403, "Google ID token audience mismatch.");
   }
-  const isVerified = idInfo?.email_verified === true || idInfo?.email_verified === "true";
-  if (!idInfo?.email || !isVerified) {
+
+  if (typeof payload.exp !== "number" || payload.exp * 1000 <= Date.now()) {
+    throw new ApiError(401, "Google ID token has expired.");
+  }
+
+  if (payload.email_verified !== true) {
     throw new ApiError(403, "Your Google account email address is not verified.");
   }
 
+  if (!payload.email) {
+    throw new ApiError(401, "Google ID token does not include an email address.");
+  }
+
   return {
-    email: String(idInfo.email).trim().toLowerCase(),
-    name: String(idInfo.name || idInfo.email).trim(),
-    picture: idInfo.picture,
-    sub: String(idInfo.sub || ""),
+    email: String(payload.email).trim().toLowerCase(),
+    name: String(payload.name || payload.email).trim(),
+    picture: payload.picture,
+    sub: String(payload.sub || ""),
   };
 }

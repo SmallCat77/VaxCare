@@ -10,6 +10,7 @@ export interface LocalUser {
   password_hash: string;
   display_name: string;
   role: "admin" | "worker";
+  status: "pending" | "approved" | "rejected";
   avatar: string;
   title: string;
   created_at?: Date;
@@ -107,6 +108,7 @@ export const localUsers: LocalUser[] = [
     password_hash: "$2b$10$PnUZwREExo/ixpjOWa/D7.SUdbp5/uEz8t8tiplZwGYDICEJbSMvu", // admin2025
     display_name: "Dr. Pedro Cruz",
     role: "admin",
+    status: "approved",
     avatar: "P",
     title: "Barangay Health Officer",
     created_at: new Date(),
@@ -118,6 +120,7 @@ export const localUsers: LocalUser[] = [
     password_hash: "$2b$10$0XKXLnTWkzyDtq7250i5W.ysgW6SZUYoCRO/ez5bT7G0cgQd81I6C", // health123
     display_name: "RN Ana Reyes",
     role: "worker",
+    status: "approved",
     avatar: "A",
     title: "Registered Nurse",
     created_at: new Date(),
@@ -129,6 +132,7 @@ export const localUsers: LocalUser[] = [
     password_hash: "$2b$10$HRby3qyO/oSvm3XgNwTVtuhYzU9HCmSNtgFVG091pd6ZJqIdPr4EG", // health123
     display_name: "RN Luz Garcia",
     role: "worker",
+    status: "approved",
     avatar: "L",
     title: "Registered Nurse",
     created_at: new Date(),
@@ -294,6 +298,7 @@ export async function executeFallbackQuery(text: string, params: any[] = []): Pr
     }
     if (norm.startsWith("INSERT INTO users")) {
       const hasEmailCol = norm.includes("(username, email, password_hash");
+      const hasStatusCol = norm.includes(", status)");
       const usernameVal = String(params[0] || "").trim();
       const emailVal = hasEmailCol ? String(params[1] || "").trim().toLowerCase() : undefined;
       const existing = localUsers.find(
@@ -316,6 +321,7 @@ export async function executeFallbackQuery(text: string, params: any[] = []): Pr
             role: params[4] || "worker",
             avatar: params[5] || params[3]?.charAt(0) || "U",
             title: params[6] || "Staff",
+            status: (hasStatusCol ? params[7] : "approved") || "approved",
             created_at: new Date(),
           }
         : {
@@ -327,6 +333,7 @@ export async function executeFallbackQuery(text: string, params: any[] = []): Pr
             role: params[3] || "worker",
             avatar: params[4] || params[2]?.charAt(0) || "U",
             title: params[5] || "Staff",
+            status: (hasStatusCol ? params[6] : "approved") || "approved",
             created_at: new Date(),
           };
       localUsers.push(newUser);
@@ -335,6 +342,11 @@ export async function executeFallbackQuery(text: string, params: any[] = []): Pr
     if (norm.startsWith("UPDATE users SET password_hash")) {
       const u = localUsers.find(user => user.id === Number(params[1]));
       if (u) u.password_hash = params[0];
+      return { rows: u ? [u] : [], rowCount: u ? 1 : 0 };
+    }
+    if (norm.startsWith("UPDATE users SET status = $1")) {
+      const u = localUsers.find(user => user.id === Number(params[1]));
+      if (u) u.status = params[0];
       return { rows: u ? [u] : [], rowCount: u ? 1 : 0 };
     }
     if (norm.startsWith("UPDATE users SET")) {

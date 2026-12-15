@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { requireAuth, requireRole } from "../middleware/auth";
-import { getUsers, createUser, updateUser, deleteUser, updatePassword } from "../controllers/users.controller";
+import { getUsers, createUser, updateUser, deleteUser, updatePassword, updateUserStatus } from "../controllers/users.controller";
 import { ApiError } from "../middleware/errorHandler";
 
 const router = Router();
@@ -11,6 +11,7 @@ router.use(requireAuth); // Must be logged in
 router.get("/", requireRole("admin"), getUsers);
 router.post("/", requireRole("admin"), createUser);
 router.put("/:id", requireRole("admin"), updateUser);
+router.put("/:id/status", requireRole("admin"), updateUserStatus);
 router.delete("/:id", requireRole("admin"), deleteUser);
 
 // Allow users to update their own password, OR admin to update any password

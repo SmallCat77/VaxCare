@@ -3,7 +3,11 @@
 // request/response plumbing, and mapping the API's snake_case rows onto the
 // camelCase shapes the UI components expect.
 
-const API_BASE = (import.meta as any).env?.VITE_API_URL || "http://localhost:4000/api";
+const rawApiBase = (import.meta as any).env?.VITE_API_URL;
+const API_BASE =
+  rawApiBase && String(rawApiBase).trim()
+    ? String(rawApiBase).trim().replace(/\/+$/, "")
+    : "/api";
 
 const TOKEN_KEY = "vaxcare_token";
 const LOCAL_STORE_KEY = "vaxcare_local_fallback_store_v1";
@@ -234,9 +238,9 @@ function handleLocalFallbackRequest<T>(path: string, options: RequestInit = {}):
     } as unknown as T;
   }
 
-  // 1b. Staff Register: POST /auth/register-staff
+  // 1b. Staff Register: POST /auth/register-staff (creates a pending worker request; never grants active role)
   if (path === "/auth/register-staff" && method === "POST") {
-    const { email, username, password, displayName, role = "worker", title } = body;
+    const { email, username, password, displayName, title } = body;
     const staffEmail = String(email || username || "").trim().toLowerCase();
     if (!staffEmail || !password || !displayName) {
       throw new ApiClientError(400, "Gmail address, password, and full name are required");
@@ -245,26 +249,29 @@ function handleLocalFallbackRequest<T>(path: string, options: RequestInit = {}):
       throw new ApiClientError(409, "This Gmail address is already registered as staff.");
     }
     const nextId = store.users.reduce((max, u) => Math.max(max, u.id), 0) + 1;
-    const staffTitle = title || (role === "admin" ? "Barangay Health Officer" : "Registered Nurse");
+    const staffTitle = String(title || "Registered Nurse").trim() || "Registered Nurse";
     const newUser = {
       id: nextId,
       username: staffEmail,
       email: staffEmail,
       password: String(password),
       display_name: String(displayName).trim(),
-      role: (role === "admin" ? "admin" : "worker") as "admin" | "worker",
+      role: "worker" as const,
+      status: "pending",
       avatar: String(displayName).trim().charAt(0).toUpperCase() || "S",
       title: staffTitle,
       created_at: new Date().toISOString(),
     };
-    store.users.push(newUser);
+    store.users.push(newUser as any);
     saveFallbackStore(store);
     return {
-      token: `local-jwt-${newUser.id}-${Date.now()}`,
+      pending: true,
+      message: "Your staff registration request has been submitted and is pending administrator approval before you can sign in.",
       user: {
         username: newUser.email || newUser.username,
         displayName: newUser.display_name,
         role: newUser.role,
+        status: "pending",
         avatar: newUser.avatar,
         title: newUser.title,
       },
@@ -812,12 +819,11 @@ export const authApi = {
       username?: string;
       password: string;
       displayName: string;
-      role?: "admin" | "worker";
       title?: string;
     },
     recaptchaToken?: string
   ) =>
-    request<{ token: string; user: any }>("/auth/register-staff", {
+    request<{ pending?: boolean; message?: string; token?: string; user: any }>("/auth/register-staff", {
       method: "POST",
       body: JSON.stringify({
         ...data,
@@ -852,12 +858,12 @@ export const authApi = {
         recaptchaToken,
       }),
     }),
-  googleStaffLogin: (data: { accessToken?: string; idToken?: string }) =>
+  googleStaffLogin: (data: { idToken: string }) =>
     request<{ token: string; user: any }>("/auth/google/login", {
       method: "POST",
       body: JSON.stringify(data),
     }),
-  googleVerifyForReset: (data: { accessToken?: string; idToken?: string; expectedEmail?: string }) =>
+  googleVerifyForReset: (data: { idToken: string; expectedEmail?: string }) =>
     request<{ verified: boolean; email: string; displayName: string; resetToken: string }>(
       "/auth/google/verify-reset",
       {

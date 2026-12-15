@@ -6,14 +6,16 @@ import { asyncHandler, ApiError } from "../middleware/errorHandler";
 // GET /api/users
 export const getUsers = asyncHandler(async (req: Request, res: Response) => {
   const { rows } = await pool.query(
-    `SELECT id, username, display_name, role, avatar, title, created_at FROM users WHERE role IN ('admin', 'worker') ORDER BY created_at ASC`
+    `SELECT id, username, email, display_name, role, COALESCE(status, 'approved') AS status, avatar, title, created_at FROM users WHERE role IN ('admin', 'worker') ORDER BY created_at ASC`
   );
   
   const mapped = rows.map((r: any) => ({
     id: r.id,
     username: r.username,
+    email: r.email ?? r.username,
     displayName: r.display_name,
     role: r.role,
+    status: r.status || "approved",
     avatar: r.avatar,
     title: r.title,
     createdAt: r.created_at
@@ -38,18 +40,21 @@ export const createUser = asyncHandler(async (req: Request, res: Response) => {
   const avatar = displayName.charAt(0).toUpperCase();
 
   try {
+    const emailVal = username.includes("@") ? username.trim().toLowerCase() : null;
     const { rows } = await pool.query(
-      `INSERT INTO users (username, password_hash, display_name, role, avatar, title) 
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, username, display_name, role, avatar, title, created_at`,
-      [username, passwordHash, displayName, role, avatar, title]
+      `INSERT INTO users (username, email, password_hash, display_name, role, avatar, title, status) 
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, username, email, display_name, role, status, avatar, title, created_at`,
+      [username.trim(), emailVal, passwordHash, displayName, role, avatar, title, "approved"]
     );
 
     const r = rows[0];
     res.status(201).json({
       id: r.id,
       username: r.username,
+      email: r.email ?? r.username,
       displayName: r.display_name,
       role: r.role,
+      status: r.status || "approved",
       avatar: r.avatar,
       title: r.title,
       createdAt: r.created_at
@@ -133,4 +138,39 @@ export const updatePassword = asyncHandler(async (req: Request, res: Response) =
   }
 
   res.json({ message: "Password updated successfully" });
+});
+
+// PUT /api/users/:id/status (admin approves or rejects pending staff registration)
+export const updateUserStatus = asyncHandler(async (req: Request, res: Response) => {
+  const id = req.params.id;
+  const status = String(req.body?.status || "").trim().toLowerCase();
+  if (status !== "approved" && status !== "rejected" && status !== "pending") {
+    throw new ApiError(400, "Invalid status. Must be 'approved', 'rejected', or 'pending'.");
+  }
+
+  if ((req as any).user?.id?.toString() === id && status !== "approved") {
+    throw new ApiError(400, "Cannot deactivate your own admin account.");
+  }
+
+  const { rows } = await pool.query(
+    `UPDATE users SET status = $1 WHERE id = $2 RETURNING id, username, email, display_name, role, status, avatar, title, created_at`,
+    [status, id]
+  );
+
+  if (rows.length === 0) {
+    throw new ApiError(404, "User not found");
+  }
+
+  const r = rows[0];
+  res.json({
+    id: r.id,
+    username: r.username,
+    email: r.email ?? r.username,
+    displayName: r.display_name,
+    role: r.role,
+    status: r.status,
+    avatar: r.avatar,
+    title: r.title,
+    createdAt: r.created_at,
+  });
 });

@@ -26,11 +26,11 @@ const app = express();
 // Trust 1 reverse proxy hop (Fly.io terminates TLS at its edge proxy and forwards Fly-Client-IP and X-Forwarded-For)
 app.set("trust proxy", 1);
 
-// Allowed frontend origins for CORS (Vercel production URL, local dev, plus optional Vercel previews)
-const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || process.env.CORS_ORIGIN || "http://localhost:5173")
+// Allowed frontend origins from environment variable only (comma-separated; never "*")
+const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || process.env.CORS_ORIGIN || "")
   .split(",")
-  .map((origin) => origin.trim())
-  .filter(Boolean);
+  .map((origin) => origin.trim().replace(/\/+$/, ""))
+  .filter((origin) => Boolean(origin) && origin !== "*");
 
 // ALLOW_VERCEL_PREVIEWS defaults to false. Must remain OFF (false) in production.
 // Preview deployments get dynamic subdomains that cannot validate production reCAPTCHA tokens.
@@ -41,16 +41,13 @@ app.use(cors({
     // Permit non-browser requests (Fly.io health checks, curl) without an Origin header
     if (!origin) return callback(null, true);
 
-    // Exact origin match (e.g. https://vaxcare.vercel.app or http://localhost:5173)
-    if (allowedOrigins.includes(origin)) return callback(null, true);
+    const normalizedOrigin = origin.trim().replace(/\/+$/, "");
 
-    // Allow any localhost / 127.0.0.1 port in non-production local development
-    if (process.env.NODE_ENV !== "production" && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
-      return callback(null, true);
-    }
+    // Exact origin match from CORS_ALLOWED_ORIGINS / CORS_ORIGIN
+    if (allowedOrigins.includes(normalizedOrigin)) return callback(null, true);
 
     // Optional environment-driven rule to support Vercel preview deployments (*.vercel.app)
-    if (allowVercelPreviews && /^https:\/\/[a-zA-Z0-9_-]+\.vercel\.app$/.test(origin)) {
+    if (allowVercelPreviews && /^https:\/\/[a-zA-Z0-9_-]+\.vercel\.app$/.test(normalizedOrigin)) {
       return callback(null, true);
     }
 

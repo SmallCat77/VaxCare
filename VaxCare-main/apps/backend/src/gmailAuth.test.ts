@@ -1,24 +1,45 @@
 import express from "express";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import nodemailer from "nodemailer";
 import authRoutes from "./routes/auth.routes";
 import { errorHandler } from "./middleware/errorHandler";
+import { googleOAuthClient } from "./services/gmail.service";
+
+function signRs256Jwt(
+  payload: Record<string, any>,
+  privateKeyPem: string,
+  kid = "test-kid-1"
+): string {
+  const headerB64 = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", kid })).toString("base64url");
+  const payloadB64 = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const sig = crypto.sign("RSA-SHA256", Buffer.from(signingInput), privateKeyPem).toString("base64url");
+  return `${signingInput}.${sig}`;
+}
 
 async function runGmailAuthTests() {
   console.log("\n=======================================================");
-  console.log("  Running Gmail Forgot-Password & Google OAuth Tests   ");
+  console.log("  Running Gmail Forgot-Password & Google ID Token Tests");
   console.log("=======================================================\n");
 
-  const originalFetch = global.fetch;
+  const originalGetCerts = googleOAuthClient.getFederatedSignonCertsAsync.bind(googleOAuthClient);
   const originalCreateTransport = nodemailer.createTransport;
   const originalEnv = { ...process.env };
+
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
 
   process.env.NODE_ENV = "development";
   process.env.RECAPTCHA_SECRET_KEY = "";
   process.env.GMAIL_USER = "vaxcare.mailer@gmail.com";
   process.env.GMAIL_APP_PASSWORD = "abcd efgh ijkl mnop";
   process.env.GOOGLE_CLIENT_ID = "test-google-client-id.apps.googleusercontent.com";
+  process.env.FRONTEND_URL = "http://localhost:5173";
 
   const sentEmails: Array<{ to: string; subject: string; text: string }> = [];
 
@@ -33,33 +54,25 @@ async function runGmailAuthTests() {
     },
   });
 
-  global.fetch = async (url: any) => {
-    const u = String(url);
-    if (u.includes("oauth2/v3/tokeninfo")) {
-      if (u.includes("valid-google-access-token")) {
-        return new globalThis.Response(
-          JSON.stringify({ aud: process.env.GOOGLE_CLIENT_ID, expires_in: 3600 }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        );
-      }
-      return new globalThis.Response(JSON.stringify({ error_description: "Invalid token" }), {
-        status: 400,
-        headers: { "Content-Type": "application/json" },
-      });
-    }
-    if (u.includes("oauth2/v3/userinfo")) {
-      return new globalThis.Response(
-        JSON.stringify({
-          sub: "google-sub-1",
-          email: "ana.reyes@gmail.com",
-          email_verified: true,
-          name: "RN Ana Reyes",
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
-      );
-    }
-    return originalFetch(url);
-  };
+  (googleOAuthClient as any).getFederatedSignonCertsAsync = async () => ({
+    certs: { "test-kid-1": publicKey },
+    format: "PEM",
+  });
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const validAnaIdToken = signRs256Jwt(
+    {
+      iss: "https://accounts.google.com",
+      aud: process.env.GOOGLE_CLIENT_ID,
+      sub: "google-sub-ana",
+      email: "ana.reyes@gmail.com",
+      email_verified: true,
+      name: "RN Ana Reyes",
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    },
+    privateKey
+  );
 
   const app = express();
   app.set("trust proxy", 1);
@@ -165,16 +178,16 @@ async function runGmailAuthTests() {
     assert.equal(reuseRes.status, 400);
     console.log("✓ PASS - Reusing a consumed Gmail OTP code is rejected");
 
-    // 6. Verify with Google OAuth & change password
+    // 6. Verify with Google ID token & change password
     const googleMismatchRes = await callApi("/api/auth/google/verify-reset", "POST", {
-      accessToken: "valid-google-access-token",
+      idToken: validAnaIdToken,
       expectedEmail: "admin@gmail.com",
     });
     assert.equal(googleMismatchRes.status, 403);
-    console.log("✓ PASS - Google OAuth reset rejects mismatched Gmail accounts");
+    console.log("✓ PASS - Google ID token reset rejects mismatched Gmail accounts");
 
     const googleVerifyRes = await callApi("/api/auth/google/verify-reset", "POST", {
-      accessToken: "valid-google-access-token",
+      idToken: validAnaIdToken,
       expectedEmail: "ana.reyes@gmail.com",
     });
     assert.equal(googleVerifyRes.status, 200);
@@ -188,17 +201,17 @@ async function runGmailAuthTests() {
     });
     assert.equal(googleResetRes.status, 200);
 
-    // 7. Google direct staff sign-in
+    // 7. Google direct staff sign-in via verified ID token
     const googleLoginRes = await callApi("/api/auth/google/login", "POST", {
-      accessToken: "valid-google-access-token",
+      idToken: validAnaIdToken,
     });
     assert.equal(googleLoginRes.status, 200);
     assert.ok(googleLoginRes.data.token);
-    console.log("✓ PASS - Google OAuth verification reset & Google Sign-In both succeeded");
+    console.log("✓ PASS - Google ID token verification reset & Google Sign-In both succeeded");
 
-    console.log("\nAll Gmail & Google OAuth tests passed!");
+    console.log("\nAll Gmail & Google ID Token tests passed!");
   } finally {
-    global.fetch = originalFetch;
+    (googleOAuthClient as any).getFederatedSignonCertsAsync = originalGetCerts;
     (nodemailer as any).createTransport = originalCreateTransport;
     process.env = originalEnv;
   }

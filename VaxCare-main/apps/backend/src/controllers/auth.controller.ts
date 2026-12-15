@@ -10,7 +10,7 @@ import {
   isGmailSmtpConfigured,
   isGoogleOAuthConfigured,
   sendPasswordResetEmail,
-  verifyGoogleOAuthToken,
+  verifyGoogleIdToken,
 } from "../services/gmail.service";
 
 const PASSWORD_RESET_TTL_MS = 15 * 60 * 1000;
@@ -35,15 +35,35 @@ async function findStaffByIdentifier(identifier: string) {
   return rows[0] || null;
 }
 
+function assertApprovedStaff(user: any): void {
+  const status = String(user?.status || "approved").trim().toLowerCase();
+  if (status === "pending") {
+    throw new ApiError(
+      403,
+      "Your staff registration is pending administrator approval. Please wait for an admin to approve your account."
+    );
+  }
+  if (status !== "approved") {
+    throw new ApiError(
+      403,
+      "Your staff account is not active. Please contact an administrator."
+    );
+  }
+}
+
 function buildFrontendOrigin(req: Request): string {
   if (process.env.FRONTEND_URL && process.env.FRONTEND_URL.trim()) {
     return process.env.FRONTEND_URL.trim().replace(/\/+$/, "");
   }
-  const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
-  if (origin && /^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?$/.test(origin)) {
-    return origin.replace(/\/+$/, "");
+  const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || process.env.CORS_ORIGIN || "")
+    .split(",")
+    .map((o) => o.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim().replace(/\/+$/, "") : "";
+  if (origin && allowedOrigins.includes(origin)) {
+    return origin;
   }
-  return "http://localhost:5173";
+  throw new ApiError(500, "FRONTEND_URL is not configured on the server.");
 }
 
 function buildStaffAuthPayload(user: any) {
@@ -80,6 +100,8 @@ export const staffLogin = asyncHandler(async (req: Request, res: Response) => {
 
   const valid = await bcrypt.compare(password, user.password_hash);
   if (!valid) throw new ApiError(401, "Invalid Gmail address or password");
+
+  assertApprovedStaff(user);
 
   const token = jwt.sign(
     { id: user.id, username: user.username, role: user.role },
@@ -189,9 +211,9 @@ export const registerResident = asyncHandler(async (req: Request, res: Response)
   });
 });
 
-/** POST /api/auth/register-staff  { email, username, password, displayName, role, title } */
+/** POST /api/auth/register-staff  { email, username, password, displayName, title } — creates a PENDING worker request */
 export const registerStaff = asyncHandler(async (req: Request, res: Response) => {
-  const { email, username, password, displayName, role = "worker", title } = req.body;
+  const { email, username, password, displayName, title } = req.body;
   const staffEmail = (email || username || "").trim().toLowerCase();
   if (!staffEmail || !password || !displayName) {
     throw new ApiError(400, "Gmail address, password, and full name are required");
@@ -205,29 +227,27 @@ export const registerStaff = asyncHandler(async (req: Request, res: Response) =>
     throw new ApiError(409, "This Gmail address is already registered as staff.");
   }
 
+  // Always force public self-registrations to 'worker' and 'pending' regardless of any role supplied by caller
   const hash = await bcrypt.hash(password, 10);
   const avatar = displayName.trim().charAt(0).toUpperCase() || "S";
-  const staffTitle = title || (role === "admin" ? "Barangay Health Officer" : "Registered Nurse");
+  const staffTitle = String(title || "Registered Nurse").trim() || "Registered Nurse";
 
   const { rows } = await pool.query(
-    `INSERT INTO users (username, email, password_hash, display_name, role, avatar, title)
-     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, username, display_name, role, avatar, title`,
-    [staffEmail, staffEmail, hash, displayName.trim(), role === "admin" ? "admin" : "worker", avatar, staffTitle]
+    `INSERT INTO users (username, email, password_hash, display_name, role, avatar, title, status)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, username, display_name, role, status, avatar, title`,
+    [staffEmail, staffEmail, hash, displayName.trim(), "worker", avatar, staffTitle, "pending"]
   );
   const user = rows[0];
 
-  const token = jwt.sign(
-    { id: user.id, username: user.username, role: user.role },
-    JWT_SECRET,
-    { expiresIn: "8h" }
-  );
-
-  res.status(201).json({
-    token,
+  res.status(202).json({
+    pending: true,
+    message:
+      "Your staff registration request has been submitted and is pending administrator approval before you can sign in.",
     user: {
       username: user.username,
       displayName: user.display_name,
       role: user.role,
+      status: user.status || "pending",
       avatar: user.avatar,
       title: user.title,
     },
@@ -254,6 +274,7 @@ export const forgotStaffPassword = asyncHandler(async (req: Request, res: Respon
   if (!user) {
     throw new ApiError(404, "No staff account was found for that Gmail address.");
   }
+  assertApprovedStaff(user);
 
   if (!isGmailSmtpConfigured()) {
     throw new ApiError(
@@ -324,6 +345,7 @@ export const resetStaffPassword = asyncHandler(async (req: Request, res: Respons
   if (!user) {
     throw new ApiError(404, "No staff account was found for that Gmail address.");
   }
+  assertApprovedStaff(user);
 
   const lookupEmail = (user.email || targetEmail).trim().toLowerCase();
   const { rows } = await pool.query(
@@ -366,42 +388,53 @@ export const resetStaffPassword = asyncHandler(async (req: Request, res: Respons
   });
 });
 
-/** POST /api/auth/google/login { accessToken?, idToken? } — sign in directly using verified Google Gmail account */
+/** POST /api/auth/google/login { idToken } — sign in using verified Google ID token for pre-authorized approved staff */
 export const googleStaffLogin = asyncHandler(async (req: Request, res: Response) => {
-  const { accessToken, idToken } = req.body || {};
-  const googleAccount = await verifyGoogleOAuthToken({ accessToken, idToken });
+  const { idToken } = req.body || {};
+  if (!idToken || typeof idToken !== "string") {
+    throw new ApiError(400, "A Google ID token (idToken) is required.");
+  }
+
+  const googleAccount = await verifyGoogleIdToken(idToken);
 
   const user = await findStaffByIdentifier(googleAccount.email);
   if (!user) {
     throw new ApiError(
-      404,
-      `Your Gmail account (${googleAccount.email}) is verified, but no VaxCare staff account is registered with it yet. Please register first.`
+      403,
+      `Your Google account (${googleAccount.email}) is not authorized for VaxCare staff access. Contact an administrator to approve your email.`
     );
   }
 
+  assertApprovedStaff(user);
   res.json(buildStaffAuthPayload(user));
 });
 
-/** POST /api/auth/google/verify-reset { accessToken?, idToken?, expectedEmail? } — verify Gmail ownership via Google OAuth to allow password change */
+/** POST /api/auth/google/verify-reset { idToken, expectedEmail? } — verify Gmail ownership via Google ID token to allow password change */
 export const googleVerifyForReset = asyncHandler(async (req: Request, res: Response) => {
-  const { accessToken, idToken, expectedEmail } = req.body || {};
-  const googleAccount = await verifyGoogleOAuthToken({ accessToken, idToken });
+  const { idToken, expectedEmail } = req.body || {};
+  if (!idToken || typeof idToken !== "string") {
+    throw new ApiError(400, "A Google ID token (idToken) is required.");
+  }
+
+  const googleAccount = await verifyGoogleIdToken(idToken);
 
   const normalizedExpected = typeof expectedEmail === "string" ? expectedEmail.trim().toLowerCase() : "";
   if (normalizedExpected && normalizedExpected !== googleAccount.email) {
     throw new ApiError(
       403,
-      `You signed in with ${googleAccount.email}, which does not match ${normalizedExpected}. Please connect the matching Gmail account.`
+      `You signed in with ${googleAccount.email}, which does not match ${normalizedExpected}. Please sign in with the matching Gmail account.`
     );
   }
 
   const user = await findStaffByIdentifier(googleAccount.email);
   if (!user) {
     throw new ApiError(
-      404,
-      `Your Gmail account (${googleAccount.email}) is verified, but no VaxCare staff account is registered with it.`
+      403,
+      `Your Google account (${googleAccount.email}) is not authorized for VaxCare staff access.`
     );
   }
+
+  assertApprovedStaff(user);
 
   const targetEmail = (user.email || googleAccount.email).trim().toLowerCase();
   const rawToken = crypto.randomBytes(32).toString("hex");

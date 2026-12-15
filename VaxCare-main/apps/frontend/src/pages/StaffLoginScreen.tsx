@@ -8,32 +8,26 @@ import {
 import { authApi, setToken, ApiClientError } from "../lib/api";
 import { AuthUser } from "../lib/types";
 import { getRecaptchaToken } from "../lib/recaptcha";
-import { getEnvGoogleClientId, requestGoogleGmailAccessToken } from "../lib/googleAuth";
+import { getEnvGoogleClientId } from "../lib/googleAuth";
+import { GoogleIdButton } from "../components/GoogleIdButton";
 import { RecaptchaLegalNotice } from "../components/RecaptchaLegalNotice";
 
 const AUTH_USER_KEY = "vaxcare_user";
 
-function GoogleIcon({ size = 16 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" className="shrink-0">
-      <path
-        fill="#4285F4"
-        d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-      />
-      <path
-        fill="#34A853"
-        d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
-      />
-      <path
-        fill="#FBBC05"
-        d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
-      />
-      <path
-        fill="#EA4335"
-        d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
-      />
-    </svg>
-  );
+function formatGoogleAuthError(err: any, context: string): string {
+  if ((import.meta as any).env?.DEV) {
+    console.error(`[${context}]`, err);
+  }
+  if (err instanceof ApiClientError) {
+    if (err.status === 403) {
+      return err.message;
+    }
+    if (err.status >= 500) {
+      return err.message || "Authentication server error. Please try again later.";
+    }
+    return err.message;
+  }
+  return "Could not reach the authentication server. Please check your connection and try again.";
 }
 
 export function StaffLoginScreen({ onLogin }: { onLogin: (user: AuthUser) => void }) {
@@ -48,7 +42,6 @@ export function StaffLoginScreen({ onLogin }: { onLogin: (user: AuthUser) => voi
   // Register State
   const [regFullName, setRegFullName] = useState("");
   const [regEmail, setRegEmail] = useState("");
-  const [regRole, setRegRole] = useState<"worker" | "admin">("worker");
   const [regTitle, setRegTitle] = useState("Registered Nurse");
   const [regPassword, setRegPassword] = useState("");
   const [regConfirmPassword, setRegConfirmPassword] = useState("");
@@ -185,11 +178,24 @@ export function StaffLoginScreen({ onLogin }: { onLogin: (user: AuthUser) => voi
           email: regEmail.trim(),
           password: regPassword,
           displayName: regFullName.trim(),
-          role: regRole,
           title: regTitle.trim(),
         },
         token
       );
+
+      if (res.pending || !res.token) {
+        setEmail(regEmail.trim().toLowerCase());
+        setRegFullName("");
+        setRegEmail("");
+        setRegPassword("");
+        setRegConfirmPassword("");
+        setMode("signin");
+        setSuccessMessage(
+          res.message ||
+            "Your staff registration request has been submitted and is pending administrator approval before you can sign in."
+        );
+        return;
+      }
 
       setToken(res.token);
       localStorage.setItem(AUTH_USER_KEY, JSON.stringify(res.user));
@@ -200,6 +206,7 @@ export function StaffLoginScreen({ onLogin }: { onLogin: (user: AuthUser) => voi
           ? err.message
           : "Staff registration could not be completed. Please check your details or try a different Gmail address."
       );
+    } finally {
       setLoading(false);
     }
   }
@@ -217,41 +224,18 @@ export function StaffLoginScreen({ onLogin }: { onLogin: (user: AuthUser) => voi
     setSuccessMessage("");
   }
 
-  async function resolveGoogleClientId(): Promise<string | null> {
-    if (googleClientId) return googleClientId;
-    try {
-      const cfg = await authApi.getGmailConfig();
-      if (cfg.googleClientId) {
-        setGoogleClientId(cfg.googleClientId);
-        return cfg.googleClientId;
-      }
-    } catch {
-      // ignore; requestGoogleGmailAccessToken will surface the clear configuration message
-    }
-    return null;
-  }
-
-  // Connect & Sign In directly with Google Gmail OAuth
-  async function handleGoogleSignIn() {
+  // Sign In with verified Google Identity Services ID Token
+  async function handleGoogleIdTokenLogin(idToken: string) {
     setError("");
     setSuccessMessage("");
     setGoogleLoading(true);
     try {
-      const resolvedClientId = await resolveGoogleClientId();
-      const accessToken = await requestGoogleGmailAccessToken({
-        clientId: resolvedClientId,
-        loginHint: email.trim() || undefined,
-      });
-      const { token: authToken, user } = await authApi.googleStaffLogin({ accessToken });
+      const { token: authToken, user } = await authApi.googleStaffLogin({ idToken });
       setToken(authToken);
       localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
       onLogin(user as AuthUser);
     } catch (err: any) {
-      setError(
-        err instanceof ApiClientError
-          ? err.message
-          : err?.message || "Could not connect to your Google Gmail account."
-      );
+      setError(formatGoogleAuthError(err, "Google Staff Sign-In"));
     } finally {
       setGoogleLoading(false);
     }
@@ -297,19 +281,14 @@ export function StaffLoginScreen({ onLogin }: { onLogin: (user: AuthUser) => voi
     }
   }
 
-  // Step 1B: Connect & verify actual Gmail ownership via Google OAuth
-  async function handleGoogleVerifyForReset() {
+  // Step 1B: Verify actual Gmail ownership via Google Identity Services ID Token
+  async function handleGoogleIdTokenForReset(idToken: string) {
     setError("");
     setSuccessMessage("");
     setGoogleLoading(true);
     try {
-      const resolvedClientId = await resolveGoogleClientId();
-      const accessToken = await requestGoogleGmailAccessToken({
-        clientId: resolvedClientId,
-        loginHint: forgotEmail.trim() || undefined,
-      });
       const res = await authApi.googleVerifyForReset({
-        accessToken,
+        idToken,
         expectedEmail: forgotEmail.trim() || undefined,
       });
       setForgotEmail(res.email);
@@ -317,13 +296,9 @@ export function StaffLoginScreen({ onLogin }: { onLogin: (user: AuthUser) => voi
       setOtpCode("");
       setVerifiedVia("google_oauth");
       setResetStep("change_password");
-      setSuccessMessage(`Google Gmail account verified (${res.email}). Enter your new password below.`);
+      setSuccessMessage(`Google account verified (${res.email}). Enter your new password below.`);
     } catch (err: any) {
-      setError(
-        err instanceof ApiClientError
-          ? err.message
-          : err?.message || "Could not verify your Google Gmail account."
-      );
+      setError(formatGoogleAuthError(err, "Google Password Reset Verification"));
     } finally {
       setGoogleLoading(false);
     }
@@ -631,20 +606,18 @@ export function StaffLoginScreen({ onLogin }: { onLogin: (user: AuthUser) => voi
                 <div className="relative flex items-center py-1">
                   <div className="flex-grow border-t border-slate-200 dark:border-[#193347]" />
                   <span className="mx-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                    or connect Gmail account
+                    or sign in with Google
                   </span>
                   <div className="flex-grow border-t border-slate-200 dark:border-[#193347]" />
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleGoogleSignIn}
+                <GoogleIdButton
+                  clientId={googleClientId}
+                  text="signin_with"
                   disabled={loading || googleLoading}
-                  className="w-full bg-white dark:bg-[#091B27] hover:bg-slate-50 dark:hover:bg-[#112C40] text-slate-800 dark:text-white border border-slate-200 dark:border-[#1E3A4E] font-bold text-sm py-2.5 px-4 rounded-xl transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2.5 shadow-xs"
-                >
-                  {googleLoading ? <RefreshCw size={15} className="animate-spin" /> : <GoogleIcon size={17} />}
-                  <span>{googleLoading ? "Connecting to Gmail…" : "Continue with Google (Gmail)"}</span>
-                </button>
+                  onCredential={handleGoogleIdTokenLogin}
+                  onError={setError}
+                />
 
                 <div className="pt-2 text-center">
                   <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -701,15 +674,13 @@ export function StaffLoginScreen({ onLogin }: { onLogin: (user: AuthUser) => voi
                     <div className="flex-grow border-t border-slate-200 dark:border-[#193347]" />
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={handleGoogleVerifyForReset}
+                  <GoogleIdButton
+                    clientId={googleClientId}
+                    text="continue_with"
                     disabled={loading || googleLoading}
-                    className="w-full bg-white dark:bg-[#091B27] hover:bg-slate-50 dark:hover:bg-[#112C40] text-slate-800 dark:text-white border border-slate-200 dark:border-[#1E3A4E] font-bold text-sm py-2.5 px-4 rounded-xl transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2.5 shadow-xs"
-                  >
-                    {googleLoading ? <RefreshCw size={15} className="animate-spin" /> : <GoogleIcon size={17} />}
-                    <span>{googleLoading ? "Connecting Google Account…" : "Connect & Verify with Google Gmail"}</span>
-                  </button>
+                    onCredential={handleGoogleIdTokenForReset}
+                    onError={setError}
+                  />
 
                   <RecaptchaLegalNotice className="pt-1" />
                 </form>
@@ -806,15 +777,13 @@ export function StaffLoginScreen({ onLogin }: { onLogin: (user: AuthUser) => voi
                   </button>
 
                   {verifiedVia === "email_otp" && (
-                    <button
-                      type="button"
-                      onClick={handleGoogleVerifyForReset}
+                    <GoogleIdButton
+                      clientId={googleClientId}
+                      text="continue_with"
                       disabled={loading || googleLoading}
-                      className="w-full bg-white dark:bg-[#091B27] hover:bg-slate-50 dark:hover:bg-[#112C40] text-slate-800 dark:text-white border border-slate-200 dark:border-[#1E3A4E] font-bold text-xs py-2.5 px-4 rounded-xl transition-all disabled:opacity-50 flex items-center justify-center gap-2"
-                    >
-                      {googleLoading ? <RefreshCw size={14} className="animate-spin" /> : <GoogleIcon size={15} />}
-                      <span>Verify with Google Gmail instead</span>
-                    </button>
+                      onCredential={handleGoogleIdTokenForReset}
+                      onError={setError}
+                    />
                   )}
 
                   <RecaptchaLegalNotice className="pt-1" />
@@ -836,40 +805,22 @@ export function StaffLoginScreen({ onLogin }: { onLogin: (user: AuthUser) => voi
                   />
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                      Staff Gmail Address *
-                    </label>
-                    <input
-                      type="email"
-                      value={regEmail}
-                      onChange={e => { setRegEmail(e.target.value); setError(""); }}
-                      placeholder="e.g. nurse.ana@gmail.com"
-                      autoComplete="email"
-                      required
-                      className="w-full bg-slate-50 dark:bg-[#091B27] border border-slate-200 dark:border-[#193347] rounded-xl px-3.5 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-slate-900 dark:focus:ring-sky-400 focus:border-slate-900 dark:focus:border-sky-400 transition-all font-mono"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                      Role Classification *
-                    </label>
-                    <select
-                      value={regRole}
-                      onChange={e => {
-                        const r = e.target.value as "worker" | "admin";
-                        setRegRole(r);
-                        if (r === "admin") setRegTitle("Barangay Health Officer");
-                        else setRegTitle("Registered Nurse");
-                      }}
-                      className="w-full bg-slate-50 dark:bg-[#091B27] border border-slate-200 dark:border-[#193347] rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-slate-900 dark:focus:ring-sky-400 focus:border-slate-900 dark:focus:border-sky-400 transition-all"
-                    >
-                      <option value="worker">Registered Nurse / Staff</option>
-                      <option value="admin">Barangay Health Officer (Admin)</option>
-                    </select>
-                  </div>
+                <div>
+                  <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    Staff Gmail Address *
+                  </label>
+                  <input
+                    type="email"
+                    value={regEmail}
+                    onChange={e => { setRegEmail(e.target.value); setError(""); }}
+                    placeholder="e.g. nurse.ana@gmail.com"
+                    autoComplete="email"
+                    required
+                    className="w-full bg-slate-50 dark:bg-[#091B27] border border-slate-200 dark:border-[#193347] rounded-xl px-3.5 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-slate-900 dark:focus:ring-sky-400 focus:border-slate-900 dark:focus:border-sky-400 transition-all font-mono"
+                  />
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    New staff requests require administrator approval before sign-in is enabled.
+                  </p>
                 </div>
 
                 <div>
@@ -937,7 +888,7 @@ export function StaffLoginScreen({ onLogin }: { onLogin: (user: AuthUser) => voi
                   className="w-full mt-2 bg-slate-900 hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 text-white font-bold text-sm py-3 px-4 rounded-xl transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 shadow-sm hover:shadow"
                 >
                   {loading ? <RefreshCw size={15} className="animate-spin" /> : <UserPlus size={16} />}
-                  <span>{loading ? "Creating Account…" : "Create Staff Account & Sign In"}</span>
+                  <span>{loading ? "Submitting Request…" : "Request Staff Account"}</span>
                 </button>
 
                 <div className="pt-2 text-center">
